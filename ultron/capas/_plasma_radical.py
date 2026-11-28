@@ -87,6 +87,7 @@ class Plasma:
         self.archivos: dict[Path, str] = {}
         self.claves: dict[Path, dict[str, dict[str, str]]] = {}
         self.paneles = False
+        self.systemd = False
         self.fondo: str | None = None
         self.guion = R.layout(self.modo)
 
@@ -96,9 +97,10 @@ class Plasma:
     def avisar(self, mensaje: str) -> None:
         (self.ctx.consola or consola()).print(f"Aviso de Plasma: {mensaje}", markup=False)
 
-    def ejecutar(self, cmd: list[str], accion: str, *, fondo: bool = False) -> bool:
+    def ejecutar(self, cmd: list[str], accion: str, *, fondo: bool = False,
+                 timeout: float = 3) -> bool:
         try:
-            bien = self.ej.run(cmd, timeout=3, check=False, fondo=fondo).ok
+            bien = self.ej.run(cmd, timeout=timeout, check=False, fondo=fondo).ok
         except ErrorEjecucion:
             bien = False
         if not bien:
@@ -106,9 +108,30 @@ class Plasma:
         return bien
 
     def servicio_activo(self) -> bool:
+        """plasmashell como servicio de systemd de usuario (Plasma 5.25+ suele serlo)."""
         return bool(self.dbus and self.programa("systemctl") and self.ej.leer(
             ["systemctl", "--user", "is-active", "--quiet", SERVICIO], timeout=2
         ).ok)
+
+    def puede_paneles(self) -> bool:
+        """Paneles en vivo: basta qdbus y poder reiniciar plasmashell (systemd o kquitapp)."""
+        return bool(self.dbus and (self.servicio_activo() or (
+            self.programa(f"kquitapp{self.version}") and self.programa(
+                f"kstart{self.version}", "kstart"))))
+
+    def parar_shell(self) -> None:
+        if self.servicio_activo():
+            self.ej.run(["systemctl", "--user", "stop", SERVICIO], timeout=5, check=False)
+        elif self.programa(f"kquitapp{self.version}"):
+            self.ej.run([f"kquitapp{self.version}", "plasmashell"], timeout=10, check=False)
+
+    def arrancar_shell(self, con_systemd: bool) -> None:
+        if con_systemd:
+            self.ej.run(["systemctl", "--user", "start", SERVICIO], timeout=5, check=False)
+            return
+        kstart = self.programa(f"kstart{self.version}", "kstart")
+        if kstart:
+            self.ej.run([kstart, "plasmashell"], check=False, fondo=True)
 
     def _recursos(self, p: dict, cfg: dict) -> None:
         tema = self.datos / "plasma" / "look-and-feel" / self.id
@@ -209,10 +232,11 @@ class Plasma:
         self._recursos(p, cfg)
         self._preferencias(cfg)
         apariencia = self.ctx.modo.capas.get("escritorio", {})
-        self.paneles = self.servicio_activo()
+        self.paneles = self.puede_paneles()
+        self.systemd = self.servicio_activo()
         wallpaper = apariencia.get("fondo")
         if self.paneles and self.programa("plasma-apply-wallpaperimage"):
-            self.fondo = wallpaper
+            self.fondo = wallpaper  # se deshace al restaurar el appletsrc capturado
         bloqueo = self.ctx.recurso(apariencia.get("fondo_bloqueo") or wallpaper or ".")
         if bloqueo.is_file():
             grupos = self.claves.setdefault(self.config / "kscreenlockerrc", {})
@@ -230,7 +254,7 @@ class Plasma:
             archivos.update(self.config / nombre for nombre in PANELES)
         return {"archivos": {str(r): capturar_archivo(r) for r in sorted(archivos)
                              if not r.is_symlink()},
-                "paneles": self.paneles}
+                "paneles": self.paneles, "systemd": self.systemd}
 
     def reconfigurar(self) -> None:
         if self.dbus:
@@ -278,37 +302,53 @@ class Plasma:
                           "no se pudo aplicar el esquema de colores.")
         self.reconfigurar()
         if self.paneles:
-            self._aplicar_paneles()
+            self._aplicar_paneles()  # incluye el fondo del modo en el mismo guion
         else:
-            self.avisar("se omiten los paneles en vivo: se necesitan qdbus y plasmashell "
-                       "gestionado por systemd de usuario con archivos de configuración propios.")
+            self.avisar("se omiten los paneles en vivo: faltan qdbus o kquitapp/kstart.")
 
-    def _aplicar_paneles(self) -> None:
-        if not self.ejecutar([self.dbus, "org.kde.plasmashell", "/PlasmaShell",
-                              "org.kde.PlasmaShell.evaluateScript", self.guion],
-                             "no se pudo aplicar la disposición de paneles."):
-            return
+    def _guion_completo(self) -> str:
+        """El guion de paneles con el fondo del modo y lanzadores que existen aquí."""
+        uri = None
         if self.fondo:
             from ultron.capas.escritorio import CapaEscritorio
 
             imagen = CapaEscritorio(self.ej, self.ctx)._fondo(self.fondo, "fondo")
-            if imagen.is_file() or self.ej.simular:
-                self.ejecutar(["plasma-apply-wallpaperimage", str(imagen)],
-                              "no se pudo aplicar la imagen de fondo.")
-        if self.version == "5":
-            self.ejecutar(["systemctl", "--user", "restart", SERVICIO],
-                          "Plasma no pudo recargar sus preferencias visuales.")
+            if imagen.is_file():
+                uri = imagen.as_uri()
+        dirs = [self.datos / "applications", Path("/usr/share/applications"),
+                Path("/var/lib/snapd/desktop/applications"),
+                Path("/var/lib/flatpak/exports/share/applications"),
+                self.datos / "flatpak/exports/share/applications"]
+        return R.layout(self.modo, uri, R.lanzadores(dirs))
+
+    def _aplicar_paneles(self) -> None:
+        self.guion = self._guion_completo()
+        if not self.ejecutar([self.dbus, "org.kde.plasmashell", "/PlasmaShell",
+                              "org.kde.PlasmaShell.evaluateScript", self.guion],
+                             "no se pudo aplicar la disposición de paneles.", timeout=30):
+            return
+        if self.version == "5":  # recarga el estilo Plasma nuevo
+            self.parar_shell()
+            self.arrancar_shell(self.systemd)
+            if not self.ej.simular:
+                import time
+
+                for _ in range(20):  # espera a que plasmashell vuelva a estar en D-Bus
+                    if self.ej.leer([self.dbus, "org.kde.plasmashell"], timeout=2).ok:
+                        break
+                    time.sleep(0.5)
 
     def restaurar(self, previo: dict) -> None:
         paneles = previo["paneles"]
+        con_systemd = previo.get("systemd", paneles)
         if paneles:
-            self.ej.run(["systemctl", "--user", "stop", SERVICIO], timeout=5)
+            self.parar_shell()
         try:
             for ruta, original in previo["archivos"].items():
                 restaurar_archivo(self.ej, Path(ruta), original)
         finally:
             if paneles:
-                self.ej.run(["systemctl", "--user", "start", SERVICIO], timeout=5)
+                self.arrancar_shell(con_systemd)
         self.reconfigurar()
         if self.programa("dbus-send"):
             self.ejecutar(["dbus-send", "--session", "--type=signal", "/KGlobalSettings",

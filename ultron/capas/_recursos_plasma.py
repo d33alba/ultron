@@ -23,11 +23,39 @@ PANELES = {
 }
 
 
-def layout(modo: str) -> str:
+LANZADORES = ("firefox_firefox.desktop", "firefox.desktop", "org.kde.dolphin.desktop",
+              "org.kde.konsole.desktop", "steam.desktop", "com.valvesoftware.Steam.desktop",
+              "discord.desktop", "spotify.desktop", "ultron-nexus.desktop")
+
+
+def lanzadores(dirs: list) -> list[str]:
+    """Lanzadores del dock que existen de verdad en este equipo (máximo uno de Firefox)."""
+    elegidos: list[str] = []
+    for nombre in LANZADORES:
+        if "firefox" in nombre and any("firefox" in e for e in elegidos):
+            continue
+        if any((d / nombre).is_file() for d in dirs):
+            elegidos.append(f"applications:{nombre}")
+    return elegidos
+
+
+def layout(modo: str, fondo: str | None = None, apps: list[str] | None = None) -> str:
     paneles = json.dumps(PANELES[modo])
     ocultar = json.dumps(modo in {"focus", "presentacion", "fantasma"})
     dock = json.dumps(modo == "gaming")
+    lista = json.dumps(apps or ["preferred://browser", "preferred://filemanager",
+                                "applications:org.kde.konsole.desktop"])  # lista, no texto
+    imagen = json.dumps(fondo or "")
     return f"""
+var imagen = {imagen};
+if (imagen) {{
+    var escritorios = desktops();
+    for (var e = 0; e < escritorios.length; e++) {{
+        escritorios[e].wallpaperPlugin = "org.kde.image";
+        escritorios[e].currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
+        escritorios[e].writeConfig("Image", imagen);
+    }}
+}}""" + f"""
 var anteriores = panels();
 var definiciones = {paneles};
 for (var i = 0; i < definiciones.length; i++) {{
@@ -55,8 +83,9 @@ for (var i = 0; i < definiciones.length; i++) {{
         var widget = panel.addWidget("org.kde.plasma." + d[3][j]);
         if ({dock} && widget && d[0] === "bottom" && d[3][j] === "icontasks") {{
             widget.currentConfigGroup = ["General"];
-            widget.writeConfig("launchers", "preferred://browser,preferred://filemanager,"
-                + "applications:org.kde.konsole.desktop");
+            widget.writeConfig("launchers", {lista});
+            widget.writeConfig("maxStripes", 1);  // una fila de iconos grandes
+            widget.writeConfig("iconSpacing", 2);
         }}
     }}
 }}

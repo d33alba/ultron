@@ -59,7 +59,7 @@ def test_plasma_disposicion_y_restauracion_exacta(monkeypatch, version, bus):
     assert perfil[0] == f"kwriteconfig{version}"
     assert ("--notify" in perfil) == (version == "6")
     assert ej.comandos("plasma-apply-desktoptheme ultron-gaming")
-    assert bool(ej.comandos("systemctl --user restart")) == (version == "5")
+    assert bool(ej.comandos("systemctl --user stop")) == (version == "5")  # recarga el estilo
     ventana = datos / "aurorae/themes/ultron-gaming/decoration.svg"
     assert ET.parse(ventana).getroot().find(".//*[@id='decoration-topleft']") is not None
     assert "file:///mis-cosas" in xbel.read_text(encoding="utf-8")
@@ -73,6 +73,30 @@ def test_plasma_disposicion_y_restauracion_exacta(monkeypatch, version, bus):
         ej.historial.index(["systemctl", "--user", "start", SERVICIO])
     )
     assert not ej.comandos("sudo") and not ej.comandos("pkexec")
+
+
+def test_plasma_524_sin_systemd_usa_kquitapp(monkeypatch):
+    """Kubuntu 22.04 (Plasma 5.24): plasmashell no es servicio de systemd."""
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    monkeypatch.setenv("KDE_SESSION_VERSION", "5")
+    applets = rutas.xdg_config_raiz() / "plasma-org.kde.plasma.desktop-appletsrc"
+    applets.parent.mkdir(parents=True, exist_ok=True)
+    applets.write_bytes(b"[Containments][1]\nplugin=org.kde.panel\n")
+    ej = EjecutorFalso(programas={"qdbus", "kwriteconfig5", "systemctl", "kquitapp5", "kstart5",
+                                  "plasma-apply-wallpaperimage"},
+                       respuestas={"systemctl --user is-active": Resultado(3, "", "")})
+    escritorio, cfg = capa("gaming", ej)
+    previo = json.loads(json.dumps(escritorio.capturar(cfg)))
+    assert previo["paneles"] and not previo["systemd"]
+    escritorio.aplicar(cfg)
+    assert any(c[0] == "qdbus" and "evaluateScript" in c[-2] for c in ej.historial)
+    applets.write_bytes(b"cambiado")
+    salir, _ = capa("gaming", ej)
+    salir.restaurar(previo)
+    assert applets.read_bytes() == b"[Containments][1]\nplugin=org.kde.panel\n"
+    orden = [c[0] for c in ej.historial]
+    assert orden.index("kquitapp5") < len(orden) - 1 - orden[::-1].index("kstart5")
+    assert not ej.comandos("systemctl --user st")
 
 
 def test_plasma_sin_servicio_y_simulado(monkeypatch):
